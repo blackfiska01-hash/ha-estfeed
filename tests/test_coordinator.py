@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -10,6 +11,7 @@ import pytest
 from custom_components.estfeed.api import (
     AccountingInterval,
     EstfeedAuthError,
+    EstfeedTimeoutError,
     MeterData,
     MeteringPoint,
     Period,
@@ -2030,3 +2032,112 @@ async def test_quarter_hour_updates_preserve_all_quarters_across_ticks(hass):
             force_start=False,
         )
     assert [row["sum"] for row in published[consumption_id]] == [4.0, 8.0, 12.0]
+
+
+def _warm_test_coordinator(hass) -> EstfeedCoordinator:
+    client = MagicMock()
+    client.get_metering_data = AsyncMock(return_value=[])
+    coordinator = EstfeedCoordinator(
+        hass=hass,
+        client=client,
+        slug="home",
+        options={CONF_RESOLUTION: Resolution.HOUR.value, CONF_BACKFILL_MONTHS: 12},
+    )
+    coordinator.meters = [_make_meter()]
+    return coordinator
+
+
+@pytest.mark.asyncio
+async def test_warm_cache_failure_is_logged_and_marked(hass, request, caplog):
+    """Regression: the post-restart warm-up stopped after its first 31-day
+    chunk without anything in the log, leaving the lagging, cost and forecast
+    sensors unavailable (cache only reached a month back) until a manual
+    reload. A failed warm-up must be logged, recorded, and push listeners."""
+    coordinator = _warm_test_coordinator(hass)
+    listener = MagicMock()
+    request.addfinalizer(coordinator.async_add_listener(listener))
+    with patch.object(
+        coordinator,
+        "async_warm_cache",
+        new=AsyncMock(side_effect=EstfeedTimeoutError("upstream slow")),
+    ):
+        coordinator.async_start_warm_cache()
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert coordinator.warm_cache_state == "failed"
+    assert coordinator.last_warm_cache_error == "EstfeedTimeoutError: upstream slow"
+    assert "Estfeed cache warm-up failed" in caplog.text
+    listener.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_warm_cache_success_marks_done(hass):
+    coordinator = _warm_test_coordinator(hass)
+    with patch.object(coordinator, "async_warm_cache", new=AsyncMock()):
+        coordinator.async_start_warm_cache()
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert coordinator.warm_cache_state == "done"
+    assert coordinator.last_warm_cache_error is None
+
+
+@pytest.mark.asyncio
+async def test_warm_cache_timeout_is_marked_failed(hass):
+    """A warm-up that never finishes must not keep the sensors on a partial
+    cache forever: it times out and becomes eligible for a retry."""
+    coordinator = _warm_test_coordinator(hass)
+
+    async def _hang() -> None:
+        await asyncio.sleep(3600)
+
+    with (
+        patch("custom_components.estfeed.coordinator.WARM_CACHE_TIMEOUT", timedelta(seconds=0.01)),
+        patch.object(coordinator, "async_warm_cache", new=_hang),
+    ):
+        coordinator.async_start_warm_cache()
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert coordinator.warm_cache_state == "failed"
+    assert coordinator.last_warm_cache_error is not None
+    assert "timed out" in coordinator.last_warm_cache_error
+
+
+@pytest.mark.asyncio
+async def test_warm_cache_not_started_twice(hass):
+    coordinator = _warm_test_coordinator(hass)
+    gate = asyncio.Event()
+    warm = AsyncMock(side_effect=gate.wait)
+    with patch.object(coordinator, "async_warm_cache", new=warm):
+        coordinator.async_start_warm_cache()
+        coordinator.async_start_warm_cache()
+        await asyncio.sleep(0)
+        gate.set()
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert warm.await_count == 1
+    assert coordinator.warm_cache_state == "done"
+
+
+@pytest.mark.asyncio
+async def test_update_retries_failed_warm_cache(hass):
+    """The hourly tick re-runs a failed warm-up, and only a failed one: a
+    finished or never-started warm-up is left alone."""
+    coordinator = _warm_test_coordinator(hass)
+    with (
+        patch(
+            "custom_components.estfeed.coordinator.get_instance",
+            return_value=_fake_recorder(),
+        ),
+        patch(
+            "custom_components.estfeed.coordinator.get_last_statistics",
+            new=MagicMock(return_value={}),
+        ),
+        patch.object(coordinator, "async_start_warm_cache") as start,
+    ):
+        await coordinator._async_update_data()
+        start.assert_not_called()
+
+        coordinator.warm_cache_state = "done"
+        await coordinator._async_update_data()
+        start.assert_not_called()
+
+        coordinator.warm_cache_state = "failed"
+        await coordinator._async_update_data()
+        start.assert_called_once()

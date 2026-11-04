@@ -187,5 +187,7 @@ async def test_diagnostics_includes_cost_stream_ids_and_nps_state(hass):
     )
     assert "last_nps_error" in coord_block
     assert coord_block["last_nps_error"] is None
+    assert coord_block["warm_cache_state"] in {"idle", "running", "done"}
+    assert coord_block["last_warm_cache_error"] is None
     assert "nps_cache_size" in coord_block
     assert isinstance(coord_block["nps_cache_size"], int)

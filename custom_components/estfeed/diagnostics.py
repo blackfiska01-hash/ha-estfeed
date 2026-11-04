@@ -67,6 +67,8 @@ async def async_get_config_entry_diagnostics(
                 for m in coordinator.meters
                 for cstream in coordinator.cost_streams_for(m)
             ],
+            "warm_cache_state": coordinator.warm_cache_state,
+            "last_warm_cache_error": coordinator.last_warm_cache_error,
             "last_nps_error": coordinator.last_nps_error,
             "nps_cache_size": coordinator.nps_cache_size,
             "nps_cache_recent": nps_cache_recent,

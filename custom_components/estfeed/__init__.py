@@ -128,9 +128,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             coordinator.async_initial_backfill(), name=f"{DOMAIN}_initial_backfill"
         )
     else:
-        hass.async_create_background_task(
-            coordinator.async_warm_cache(), name=f"{DOMAIN}_warm_cache"
-        )
+        coordinator.async_start_warm_cache()
         if needs_cost_backfill:
             # Energy stats already exist; only cost is missing — fill cost
             # without rewriting the (correct) energy series.

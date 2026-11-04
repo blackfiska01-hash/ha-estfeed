@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import defaultdict, deque
 from collections.abc import Container, Iterable, Mapping
@@ -59,6 +60,7 @@ from .const import (
     MAX_DAYS_PER_REQUEST,
     ROLLING_CACHE_DAYS,
     UPDATE_INTERVAL,
+    WARM_CACHE_TIMEOUT,
     Kind,
     Resolution,
 )
@@ -170,6 +172,13 @@ class EstfeedCoordinator(DataUpdateCoordinator[None]):
         # module and its translations from disk, so setup preloads it in the
         # executor (``async_load_holidays``) instead of doing it in the loop.
         self._holidays_cache: tuple[str | None, Container[date]] | None = None
+        # Post-restart cache warm-up. The lagging, cost and forecast sensors
+        # read only from ``self.cache``, so a warm-up that dies part-way leaves
+        # them unavailable or showing a truncated window. Track its outcome so
+        # the hourly tick can retry it and diagnostics can show what happened.
+        self._warm_task: asyncio.Task[None] | None = None
+        self.warm_cache_state: str = "idle"  # idle | running | done | failed
+        self.last_warm_cache_error: str | None = None
 
     async def async_load_holidays(self) -> None:
         """Load the public-holiday calendar off the event loop."""
@@ -473,6 +482,54 @@ class EstfeedCoordinator(DataUpdateCoordinator[None]):
         self._publish_price_statistics()
         await self.async_ensure_baselines()
         await self._flush_baselines_if_dirty()
+        if self.warm_cache_state == "failed":
+            _LOGGER.info("Retrying the Estfeed cache warm-up that failed earlier")
+            self.async_start_warm_cache()
+
+    def async_start_warm_cache(self) -> None:
+        """Run ``async_warm_cache`` as a background task unless one is running.
+
+        Failures are logged and leave ``warm_cache_state == "failed"`` so the
+        next hourly tick retries; an unhandled exception in a bare background
+        task is easy to miss in the log, and the sensors would otherwise keep
+        a partial cache until the next restart.
+        """
+        if self._warm_task is not None and not self._warm_task.done():
+            return
+        self.warm_cache_state = "running"
+        self._warm_task = self.hass.async_create_background_task(
+            self._async_guarded_warm_cache(), name=f"{DOMAIN}_warm_cache"
+        )
+
+    async def _async_guarded_warm_cache(self) -> None:
+        try:
+            async with asyncio.timeout(WARM_CACHE_TIMEOUT.total_seconds()):
+                await self.async_warm_cache()
+        except asyncio.CancelledError:
+            self.warm_cache_state = "failed"
+            self.last_warm_cache_error = "cancelled"
+            if not self.hass.is_stopping:
+                _LOGGER.warning("Estfeed cache warm-up was cancelled; will retry on next update")
+            raise
+        except TimeoutError:
+            self._warm_cache_failed(f"timed out after {WARM_CACHE_TIMEOUT}")
+        except Exception as err:  # background task: log, never propagate
+            self._warm_cache_failed(f"{type(err).__name__}: {err}")
+        else:
+            self.warm_cache_state = "done"
+            self.last_warm_cache_error = None
+
+    def _warm_cache_failed(self, reason: str) -> None:
+        self.warm_cache_state = "failed"
+        self.last_warm_cache_error = reason
+        _LOGGER.warning(
+            "Estfeed cache warm-up failed (%s); sensors may show partial data "
+            "until it is retried on the next update",
+            reason,
+        )
+        # Show whatever did get cached rather than the state computed before
+        # the warm-up started.
+        self.async_update_listeners()
 
     async def async_initial_backfill(self, months: int | None = None) -> None:
         """Run once at setup if no statistics exist for this entry's streams.

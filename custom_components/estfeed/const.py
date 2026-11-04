@@ -83,6 +83,11 @@ TARIFF_DEFAULTS: Final = {
 
 UPDATE_INTERVAL: Final = timedelta(hours=1)
 ROLLING_CACHE_DAYS: Final = 62
+# Upper bound for the post-restart cache warm-up (a handful of rate-limited
+# requests). A warm-up still running after this is treated as failed and is
+# retried on the next hourly tick instead of leaving the sensors on a partial
+# cache for the rest of the process lifetime.
+WARM_CACHE_TIMEOUT: Final = timedelta(minutes=15)
 # How far past now the hourly tick fetches spot prices: Elering publishes
 # the next day around 14:00 local, so two days always covers what exists.
 DAY_AHEAD_HORIZON_DAYS: Final = 2
