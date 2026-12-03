@@ -1859,6 +1859,31 @@ def test_malformed_tariff_period_is_ignored(hass):
     assert coord._tariff_periods() == []
 
 
+async def test_cost_for_window_prices_fixed_hours_without_spot(hass):
+    await hass.config.async_set_time_zone("Europe/Tallinn")
+    hass.config.country = "EE"
+    coord = EstfeedCoordinator(hass=hass, client=MagicMock(), slug="home", options=_FIXED_TARIFF)
+    eic = "38ZEE-00720089-N"
+    # Fri 2026-10-16 09:00 UTC = 12:00 Tallinn, a workday -> day rate.
+    hour = datetime(2026, 10, 16, 9, tzinfo=UTC)
+    coord.cache[(eic, Kind.CONSUMPTION)].append(
+        AccountingInterval(
+            period_start=hour,
+            consumption_kwh=2.0,
+            production_kwh=None,
+            consumption_m3=None,
+            production_m3=None,
+        )
+    )
+    coord.attach_nps_client(EleringNpsClient(MagicMock()))  # no cached spot prices
+
+    result = coord.cost_for_window(eic, Kind.CONSUMPTION, hour, hour + timedelta(hours=1))
+    assert result is not None
+    cost, missing = result
+    assert cost == pytest.approx(2.0 * _FIXED_DAY)
+    assert missing == 0
+
+
 async def test_price_at_fixed_contract_needs_no_spot_price(hass):
     await hass.config.async_set_time_zone("Europe/Tallinn")
     hass.config.country = "EE"
@@ -1938,7 +1963,7 @@ async def test_monthly_fee_is_added_to_consumption_cost_only(hass):
 
 def test_no_hourly_fee_when_no_period_has_monthly_fees(hass):
     coord = EstfeedCoordinator(hass=hass, client=MagicMock(), slug="home", options={})
-    assert coord._build_hourly_fee() is None
+    assert coord._hourly_fee_for(Kind.CONSUMPTION) is None
 
 
 async def test_monthly_fee_follows_tariff_periods(hass):
@@ -1952,7 +1977,7 @@ async def test_monthly_fee_follows_tariff_periods(hass):
             CONF_TARIFF_HISTORY: [{CONF_MONTHLY_FEES_EUR: 7.2, "until": "2026-07-01"}],
         },
     )
-    fee = coord._build_hourly_fee()
+    fee = coord._hourly_fee_for(Kind.CONSUMPTION)
     assert fee(datetime(2026, 6, 15, 9, tzinfo=UTC)) == pytest.approx(7.2 / 720)
     assert fee(datetime(2026, 7, 15, 9, tzinfo=UTC)) == pytest.approx(14.4 / 744)
 
@@ -2141,3 +2166,17 @@ async def test_update_retries_failed_warm_cache(hass):
         coordinator.warm_cache_state = "failed"
         await coordinator._async_update_data()
         start.assert_called_once()
+
+
+def test_tariff_state_treats_missing_new_keys_as_defaults():
+    from custom_components.estfeed import _tariff_state
+
+    before_upgrade = {CONF_VAT_PERCENT: 24.0}
+    first_save = {
+        CONF_VAT_PERCENT: 24.0,
+        CONF_USE_SPOT_PRICE: True,
+        CONF_MONTHLY_FEES_EUR: 0.0,
+        CONF_TARIFF_HISTORY: [],
+    }
+    assert _tariff_state(before_upgrade) == _tariff_state(first_save)
+    assert _tariff_state(before_upgrade) != _tariff_state({**first_save, CONF_VAT_PERCENT: 22.0})

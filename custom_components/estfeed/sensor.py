@@ -261,23 +261,33 @@ class BillForecastSensor(_EstfeedEntity, SensorEntity):
         suffix = eic_suffix(meter.eic)
         self._attr_unique_id = f"{DOMAIN}_{coordinator.slug}_bill_forecast_{suffix}"
         self._attr_native_unit_of_measurement = coordinator.hass.config.currency or "EUR"
+        self._result: dict[str, Any] | None = None
 
-    def _compute(self) -> dict[str, Any] | None:
-        return self.coordinator.bill_forecast(self._meter.eic, datetime.now(tz=UTC))
+    # Computed once per coordinator update, not per property read: each run
+    # prices the meter's whole cached month.
+    def _refresh(self) -> None:
+        self._result = self.coordinator.bill_forecast(self._meter.eic, datetime.now(tz=UTC))
+
+    async def async_added_to_hass(self) -> None:
+        self._refresh()
+        await super().async_added_to_hass()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._refresh()
+        super()._handle_coordinator_update()
 
     @property
     def available(self) -> bool:
-        return self._compute() is not None
+        return self._result is not None
 
     @property
     def native_value(self) -> float | None:
-        result = self._compute()
-        return None if result is None else result["forecast"]
+        return None if self._result is None else self._result["forecast"]
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        result = self._compute() or {}
-        return {k: v for k, v in result.items() if k != "forecast"}
+        return {k: v for k, v in (self._result or {}).items() if k != "forecast"}
 
 
 class CumulativeSinceResetSensor(_EstfeedEntity, SensorEntity):
